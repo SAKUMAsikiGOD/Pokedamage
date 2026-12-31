@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="pkd-red" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ef4444"/>
+      <stop offset="100%" stop-color="#e11d48"/>
+    </linearGradient>
+    <linearGradient id="pkd-bolt" x1="48" y1="24" x2="84" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde047"/>
+      <stop offset="100%" stop-color="#f97316"/>
+    </linearGradient>
+  </defs>
+  <!-- 外周モンスターボール -->
+  <circle cx="64" cy="64" r="56" fill="#ffffff" stroke="#0f172a" stroke-width="7"/>
+  <path d="M8 64 A56 56 0 0 1 120 64 Z" fill="url(#pkd-red)" stroke="#0f172a" stroke-width="7"/>
+  <line x1="8" y1="64" x2="120" y2="64" stroke="#0f172a" stroke-width="7"/>
+  <!-- 中央コア -->
+  <circle cx="64" cy="64" r="21" fill="#ffffff" stroke="#0f172a" stroke-width="7"/>
+  <!-- ダメージ衝撃稲妻シンボル -->
+  <path d="M70 30 L48 66 H63 L56 98 L82 59 H66 Z" fill="url(#pkd-bolt)" stroke="#0f172a" stroke-width="4" stroke-linejoin="round"/>
+</svg>

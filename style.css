@@ -1,0 +1,137 @@
+body {
+    font-family: 'Noto Sans JP', 'Inter', sans-serif;
+    background-color: #f3f4f6;
+}
+
+::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+}
+
+::-webkit-scrollbar-track {
+    background: #f1f1f1;
+}
+
+::-webkit-scrollbar-thumb {
+    background: #cbd5e1;
+    border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: #94a3b8;
+}
+
+/* 固定検索バーラッパー & フローティングトリガー */
+#sticky-search-wrapper {
+    top: var(--header-h, 0px);
+}
+
+#sticky-search-toggle.visible {
+    transform: translateY(0);
+    opacity: 1;
+}
+
+/* アコーディオン式ドロワーの展開状態 */
+#sticky-search-drawer.open {
+    max-height: 85vh;
+    opacity: 1;
+}
+
+#sticky-toggle-arrow.rotate-180 {
+    transform: rotate(180deg);
+}
+
+/* クイズ用サウンドビジュアライザーのアニメーション */
+@keyframes waveAnimation {
+    0%, 100% {
+        transform: scaleY(0.3);
+    }
+    50% {
+        transform: scaleY(1.3);
+    }
+}
+
+.quiz-wave-bar {
+    transition: none !important;
+}
+
+.quiz-wave-bar.playing {
+    will-change: transform;
+    animation: waveAnimation 0.6s ease-in-out infinite alternate;
+}
+.quiz-wave-bar:nth-child(1) { animation-delay: 0.1s; }
+.quiz-wave-bar:nth-child(2) { animation-delay: 0.25s; }
+.quiz-wave-bar:nth-child(3) { animation-delay: 0.4s; }
+.quiz-wave-bar:nth-child(4) { animation-delay: 0.15s; }
+.quiz-wave-bar:nth-child(5) { animation-delay: 0.35s; }
+.quiz-wave-bar:nth-child(6) { animation-delay: 0.5s; }
+.quiz-wave-bar:nth-child(7) { animation-delay: 0.2s; }
+
+/* パフォーマンス最適化: 画面外カードのレンダリングスキップ & タッチ操作応答改善 */
+html {
+    text-rendering: optimizeSpeed;
+    -webkit-tap-highlight-color: transparent;
+}
+
+button, a, input, select, .pokemon-card-item {
+    touch-action: manipulation;
+}
+
+.pokemon-card-item {
+    content-visibility: auto;
+    contain-intrinsic-size: 0 280px;
+    contain: layout style paint;
+}
+
+/* モバイル・タッチデバイス向けの描画・GPU負荷軽減 */
+@media (hover: none), (pointer: coarse), (max-width: 767px) {
+    .backdrop-blur-sm,
+    .backdrop-blur-md {
+        -webkit-backdrop-filter: none !important;
+        backdrop-filter: none !important;
+    }
+
+    .drop-shadow,
+    .drop-shadow-sm,
+    .drop-shadow-xs {
+        filter: none !important;
+    }
+
+    .transition-all {
+        transition-property: opacity, transform, background-color, border-color, color !important;
+        transition-duration: 120ms !important;
+    }
+}
+
+
+/* ==========================================
+   Pokédamage 専用アニメーション & UI拡張
+   ========================================== */
+@keyframes shakeHit {
+    0%, 100% { transform: translateX(0); }
+    20% { transform: translateX(-6px); }
+    40% { transform: translateX(6px); }
+    60% { transform: translateX(-4px); }
+    80% { transform: translateX(4px); }
+}
+
+.animate-hit-shake {
+    animation: shakeHit 0.38s cubic-bezier(0.36, 0.07, 0.19, 0.97) both;
+}
+
+@keyframes popIn {
+    0% { opacity: 0; transform: scale(0.94) translateY(6px); }
+    100% { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+.animate-pop-in {
+    animation: popIn 0.25s ease-out both;
+}
+
+.hp-bar-fill {
+    transition: width 0.65s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.4s ease;
+}
+
+.timer-bar-fill {
+    transition: width 0.1s linear, background-color 0.3s ease;
+}
