@@ -628,6 +628,12 @@ function playChampionsPokemonMelody(showdownId) {
     }
 }
 
+function hasFreshChampionsBattleCache(format, showdownId, season = currentChampionsSeason) {
+    const cacheKey = getChampionsBattleCacheKey(format, showdownId, season);
+    const cached = readChampionsCache(championsBattleCache, cacheKey);
+    return Boolean(cached && cached.data && Array.isArray(cached.data.rows) && !cached.isExpired);
+}
+
 async function fetchChampionsBattleData(format, showdownId, season = currentChampionsSeason) {
     const cacheKey = getChampionsBattleCacheKey(format, showdownId, season);
     const cached = readChampionsCache(championsBattleCache, cacheKey);
@@ -635,15 +641,23 @@ async function fetchChampionsBattleData(format, showdownId, season = currentCham
         return cached.data;
     }
 
-    const seasonQuery = season && season !== 'Current' ? `?season=${encodeURIComponent(season)}` : '';
-    const url = `${CHAMPIONS_API_BASE}/battle/${encodeURIComponent(format)}/${encodeURIComponent(showdownId)}${seasonQuery}`;
+    let inflight = championsInflightPromises.get(cacheKey);
+    if (!inflight) {
+        const seasonQuery = season && season !== 'Current' ? `?season=${encodeURIComponent(season)}` : '';
+        const url = `${CHAMPIONS_API_BASE}/battle/${encodeURIComponent(format)}/${encodeURIComponent(showdownId)}${seasonQuery}`;
+        inflight = fetchJsonWithTimeout(url, 8000).then(data => {
+            if (data && Array.isArray(data.rows)) {
+                writeChampionsCache(championsBattleCache, cacheKey, data);
+            }
+            return data;
+        }).finally(() => {
+            championsInflightPromises.delete(cacheKey);
+        });
+        championsInflightPromises.set(cacheKey, inflight);
+    }
 
     try {
-        const data = await fetchJsonWithTimeout(url, 10000);
-        if (data && Array.isArray(data.rows)) {
-            writeChampionsCache(championsBattleCache, cacheKey, data);
-        }
-        return data;
+        return await inflight;
     } catch (err) {
         if (cached && cached.data) return cached.data;
         throw err;

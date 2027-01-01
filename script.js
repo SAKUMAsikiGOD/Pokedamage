@@ -124,11 +124,17 @@
     const championsBattleCache = new Map();
 
     // クイズ状態
+    const QUIZ_TARGET_COUNT = 10;
+    const QUIZ_INITIAL_COUNT = 2;
+    let _quizGenerationToken = 0;
     let quizDifficulty = 'normal'; // 'normal' | 'hard'
     let quizState = {
         active: false,
         finished: false,
         questions: [],
+        targetTotal: QUIZ_TARGET_COUNT,
+        generatingRemaining: false,
+        waitingForNextQuestion: false,
         currentIndex: 0,
         score: 0,
         timeBonusTotal: 0,
@@ -614,9 +620,44 @@
         return HARD_CHOICE_ORDER.filter(k => set.has(k)).map(k => HARD_CHOICE_DEFS[k]);
     }
 
-    async function evaluateSingleQuizCandidate(pool, isHard, usedPairKeys) {
-        const atkRank = pool[Math.floor(Math.random() * pool.length)];
-        const defRank = pool[Math.floor(Math.random() * pool.length)];
+    function getCachedQuizPool(pool) {
+        if (!Array.isArray(pool) || pool.length === 0) return [];
+        const hasBattleFn = typeof hasFreshChampionsBattleCache === 'function';
+        const hasLearnsetFn = typeof window.PokeDamageCalc?.hasCachedLearnset === 'function';
+        return pool.filter(r => {
+            if (!r || !r.showdownId) return false;
+            const battleOk = hasBattleFn ? hasFreshChampionsBattleCache('Singles', r.showdownId, 'Current') : false;
+            if (!battleOk) return false;
+            const p = resolvePokemonByShowdown(r.showdownId, r.name);
+            return Boolean(p && (!hasLearnsetFn || window.PokeDamageCalc.hasCachedLearnset(p)));
+        });
+    }
+
+    function pickRandomPair(sourcePool, secondaryPool = null) {
+        if (!Array.isArray(sourcePool) || sourcePool.length === 0) return [null, null];
+        const atk = sourcePool[Math.floor(Math.random() * sourcePool.length)];
+        const defPool = (secondaryPool && secondaryPool.length >= 2) ? secondaryPool : sourcePool;
+        const def = defPool[Math.floor(Math.random() * defPool.length)];
+        return [atk, def];
+    }
+
+    async function prefetchOneNewPokemon(pool) {
+        const cachedSet = new Set(getCachedQuizPool(pool).map(r => r.showdownId));
+        const uncached = pool.filter(r => r && r.showdownId && !cachedSet.has(r.showdownId));
+        if (uncached.length === 0) return;
+        const pick = uncached[Math.floor(Math.random() * uncached.length)];
+        try {
+            const p = await ensureChampionsPokemonResolved(pick);
+            await Promise.all([
+                fetchChampionsBattleData('Singles', pick.showdownId, 'Current').catch(() => null),
+                p ? window.PokeDamageCalc.fetchPokemonLearnset(p).catch(() => null) : Promise.resolve(null)
+            ]);
+        } catch { }
+    }
+
+    async function evaluateSingleQuizCandidate(pool, isHard, usedPairKeys, atkOverride = null, defOverride = null) {
+        const atkRank = atkOverride || pool[Math.floor(Math.random() * pool.length)];
+        const defRank = defOverride || pool[Math.floor(Math.random() * pool.length)];
         if (!atkRank || !defRank || atkRank.showdownId === defRank.showdownId) return null;
 
         const pairKey = `${atkRank.showdownId}>${defRank.showdownId}`;
@@ -652,10 +693,13 @@
             majorRows = majorRows.slice(0, isHard ? 6 : 4);
         }
 
+        // 技データの取得をPromise.allで完全並列化（直列awaitボトルネックを解消）
+        const learnableRows = majorRows.filter(mr => window.PokeDamageCalc.doesPokemonLearnMove(atkLearnset, mr.name));
+        const moveDetails = await Promise.all(
+            learnableRows.map(mr => window.PokeDamageCalc.fetchMoveData(mr.name).then(md => ({ mr, md })))
+        );
         const validMoves = [];
-        for (const mr of majorRows) {
-            if (!window.PokeDamageCalc.doesPokemonLearnMove(atkLearnset, mr.name)) continue;
-            const md = await window.PokeDamageCalc.fetchMoveData(mr.name);
+        for (const { mr, md } of moveDetails) {
             if (md && md.category !== 'status' && md.power > 0) {
                 validMoves.push({ move: md, weight: Math.max(10, parseFloat(mr.percentage_value) || 20) });
             }
@@ -756,30 +800,62 @@
         return best;
     }
 
-    async function buildQuizQuestion(pool, isHard, usedPairKeys) {
+    async function buildQuizQuestion(pool, isHard, usedPairKeys, preferCached = true) {
+        const cachedPool = preferCached ? getCachedQuizPool(pool) : [];
+        const useCachedFirst = cachedPool.length >= 6;
+
         if (!isHard) {
+            // キャッシュ済みが十分あれば約65%で即座にキャッシュ利用、残りで新規ポケモンも取り込む
             for (let attempt = 0; attempt < 18; attempt++) {
-                const c = await evaluateSingleQuizCandidate(pool, false, usedPairKeys);
+                let atk = null, def = null;
+                if (useCachedFirst && Math.random() < 0.65) {
+                    [atk, def] = pickRandomPair(cachedPool);
+                }
+                const c = await evaluateSingleQuizCandidate(pool, false, usedPairKeys, atk, def);
                 if (c) return c;
             }
             return null;
         }
 
-        // ハードモード: 並列バッチで超ギリギリ(1発/2発境界)の問題を高速探索
+        // ハードモード: まず手元キャッシュ同士で爆速ローカル探索（0ms級）し、足りなければ並列新規取得
         let bestFallback = null;
         let bestFallbackDist = Infinity;
-        const maxRounds = 14;
-        const batchSize = 3;
 
+        if (useCachedFirst) {
+            const cachedRounds = 6;
+            const cachedBatch = 4;
+            for (let round = 0; round < cachedRounds; round++) {
+                const results = await Promise.all(
+                    Array.from({ length: cachedBatch }, () => {
+                        // 25%は片側をランダムにして多様性も確保
+                        const mixNew = Math.random() < 0.25;
+                        const [atk, def] = mixNew
+                            ? pickRandomPair(cachedPool, pool)
+                            : pickRandomPair(cachedPool);
+                        return evaluateSingleQuizCandidate(pool, true, usedPairKeys, atk, def);
+                    })
+                );
+                for (const c of results) {
+                    if (!c) continue;
+                    if (isHardBorderlineResult(c.calcResult)) return c;
+                    const dist = getBorderlineDistance(c.calcResult);
+                    if (dist < bestFallbackDist) {
+                        bestFallbackDist = dist;
+                        bestFallback = c;
+                    }
+                }
+            }
+        }
+
+        const maxRounds = useCachedFirst ? 6 : 12;
+        const batchSize = 3;
         for (let round = 0; round < maxRounds; round++) {
             const results = await Promise.all(
                 Array.from({ length: batchSize }, () => evaluateSingleQuizCandidate(pool, true, usedPairKeys))
             );
             for (const c of results) {
                 if (!c) continue;
-                if (isHardBorderlineResult(c.calcResult)) {
-                    return c;
-                }
+                if (isHardBorderlineResult(c.calcResult)) return c;
                 const dist = getBorderlineDistance(c.calcResult);
                 if (dist < bestFallbackDist) {
                     bestFallbackDist = dist;
@@ -790,12 +866,72 @@
         return bestFallback;
     }
 
+    function updateNextButtonPendingState() {
+        const nextBtn = document.getElementById('q-next-btn');
+        if (!nextBtn) return;
+        const hasNextReady = quizState.currentIndex + 1 < quizState.questions.length;
+        const isFinalTarget = quizState.currentIndex + 1 >= quizState.targetTotal;
+        if (isFinalTarget || (!quizState.generatingRemaining && !hasNextReady)) {
+            nextBtn.disabled = false;
+            nextBtn.innerHTML = '<span>結果を見る</span><i class="fa-solid fa-trophy"></i>';
+        } else if (quizState.waitingForNextQuestion && !hasNextReady) {
+            nextBtn.disabled = true;
+            nextBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>次の問題を準備中...</span>';
+        } else {
+            nextBtn.disabled = false;
+            nextBtn.innerHTML = '<span>次の問題へ</span><i class="fa-solid fa-arrow-right"></i>';
+        }
+    }
+
+    async function fillRemainingQuestionsInBackground(token, pool, isHard, usedPairKeys) {
+        while (token === _quizGenerationToken && quizState.active && quizState.questions.length < quizState.targetTotal) {
+            const q = await buildQuizQuestion(pool, isHard, usedPairKeys, true);
+            if (token !== _quizGenerationToken || !quizState.active) break;
+
+            if (q) {
+                if (q.pairKey) usedPairKeys.add(q.pairKey);
+                quizState.questions.push(q);
+                // もしユーザーが次問待機中だったら即座に表示
+                if (quizState.waitingForNextQuestion && quizState.currentIndex + 1 < quizState.questions.length) {
+                    quizState.waitingForNextQuestion = false;
+                    quizState.currentIndex++;
+                    renderCurrentQuizQuestion();
+                } else {
+                    updateNextButtonPendingState();
+                }
+            }
+
+            // 裏で少しずつ未取得ポケモンも補充して多様性を広げる
+            if (token === _quizGenerationToken && quizState.active) {
+                prefetchOneNewPokemon(pool);
+            }
+
+            if (!q) break;
+        }
+
+        if (token === _quizGenerationToken) {
+            quizState.generatingRemaining = false;
+            if (quizState.waitingForNextQuestion) {
+                quizState.waitingForNextQuestion = false;
+                if (quizState.currentIndex + 1 < quizState.questions.length) {
+                    quizState.currentIndex++;
+                    renderCurrentQuizQuestion();
+                } else {
+                    finishQuizSession();
+                }
+            } else {
+                updateNextButtonPendingState();
+            }
+        }
+    }
+
     window.startQuizSession = async function () {
         if (championsRankings.length < 10) {
             showMessageModal('データ準備中', 'Champions使用率データを読み込み中です。数秒待ってからもう一度お試しください。');
             return;
         }
         playSfx('decision');
+        const token = ++_quizGenerationToken;
 
         const startBtn = document.getElementById('quiz-start-btn');
         const origHtml = startBtn.innerHTML;
@@ -806,9 +942,16 @@
 
         const questions = [];
         const usedPairKeys = new Set();
-        for (let i = 0; i < 10; i++) {
-            startBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>${isHard ? 'ギリギリ問題を厳選中' : '問題を生成中'} (${i + 1} / 10問)...</span>`;
-            const q = await buildQuizQuestion(pool, isHard, usedPairKeys);
+        const initialCount = Math.min(QUIZ_INITIAL_COUNT, QUIZ_TARGET_COUNT);
+
+        for (let i = 0; i < initialCount; i++) {
+            startBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>${isHard ? 'ギリギリ問題を準備中' : '問題を準備中'} (${i + 1} / ${initialCount}問)...</span>`;
+            const q = await buildQuizQuestion(pool, isHard, usedPairKeys, true);
+            if (token !== _quizGenerationToken) {
+                startBtn.disabled = false;
+                startBtn.innerHTML = origHtml;
+                return;
+            }
             if (q) {
                 if (q.pairKey) usedPairKeys.add(q.pairKey);
                 questions.push(q);
@@ -818,7 +961,7 @@
         startBtn.disabled = false;
         startBtn.innerHTML = origHtml;
 
-        if (questions.length < 5) {
+        if (questions.length < 1) {
             showMessageModal('生成エラー', '問題の生成に失敗しました。通信状況をご確認のうえ再試行してください。');
             return;
         }
@@ -827,6 +970,9 @@
             active: true,
             finished: false,
             questions,
+            targetTotal: QUIZ_TARGET_COUNT,
+            generatingRemaining: questions.length < QUIZ_TARGET_COUNT,
+            waitingForNextQuestion: false,
             currentIndex: 0,
             score: 0,
             timeBonusTotal: 0,
@@ -844,11 +990,16 @@
         document.getElementById('quiz-play-screen').classList.remove('hidden');
 
         renderCurrentQuizQuestion();
+
+        // 3〜10問目をプレイ中に裏で先読み生成
+        if (quizState.generatingRemaining) {
+            fillRemainingQuestionsInBackground(token, pool, isHard, usedPairKeys);
+        }
     };
 
     function renderCurrentQuizQuestion() {
         const q = quizState.questions[quizState.currentIndex];
-        const totalQ = quizState.questions.length;
+        const totalQ = quizState.targetTotal || quizState.questions.length;
         const isHard = quizDifficulty === 'hard';
 
         quizState.answeredCurrent = false;
@@ -1066,12 +1217,6 @@
             `<span class="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 text-[11px] font-bold">${escapeHtml(n)}</span>`
         ).join('');
 
-        const nextBtn = document.getElementById('q-next-btn');
-        const isLast = quizState.currentIndex + 1 >= quizState.questions.length;
-        nextBtn.innerHTML = isLast
-            ? '<span>結果を見る</span><i class="fa-solid fa-trophy"></i>'
-            : '<span>次の問題へ</span><i class="fa-solid fa-arrow-right"></i>';
-
         quizState.history.push({
             index: quizState.currentIndex,
             question: q,
@@ -1079,22 +1224,30 @@
             isTimeout
         });
 
+        updateNextButtonPendingState();
         fbPanel.classList.remove('hidden');
     };
 
     window.nextQuizQuestion = function () {
         playSfx('decision');
-        if (quizState.currentIndex + 1 >= quizState.questions.length) {
-            finishQuizSession();
-        } else {
+        if (quizState.currentIndex + 1 < quizState.questions.length) {
+            quizState.waitingForNextQuestion = false;
             quizState.currentIndex++;
             renderCurrentQuizQuestion();
+        } else if (quizState.generatingRemaining && quizState.currentIndex + 1 < quizState.targetTotal) {
+            quizState.waitingForNextQuestion = true;
+            updateNextButtonPendingState();
+        } else {
+            finishQuizSession();
         }
     };
 
     function finishQuizSession() {
+        _quizGenerationToken++;
         quizState.active = false;
         quizState.finished = true;
+        quizState.generatingRemaining = false;
+        quizState.waitingForNextQuestion = false;
         clearInterval(quizState.timerId);
 
         document.getElementById('quiz-play-screen').classList.add('hidden');
@@ -1136,8 +1289,11 @@
     }
 
     window.abortQuizToSetup = function () {
+        _quizGenerationToken++;
         quizState.active = false;
         quizState.finished = false;
+        quizState.generatingRemaining = false;
+        quizState.waitingForNextQuestion = false;
         clearInterval(quizState.timerId);
         document.getElementById('quiz-play-screen').classList.add('hidden');
         document.getElementById('quiz-result-screen').classList.add('hidden');
@@ -1157,8 +1313,11 @@
     };
 
     function loadQuestionToCalc(q) {
+        _quizGenerationToken++;
         quizState.active = false;
         quizState.finished = true;
+        quizState.generatingRemaining = false;
+        quizState.waitingForNextQuestion = false;
         clearInterval(quizState.timerId);
         applySetupToCalcSide('atk', {
             pokemon: q.attacker.pokemon,

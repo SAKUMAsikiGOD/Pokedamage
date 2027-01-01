@@ -877,6 +877,9 @@ function clearAllPokemonDataCache() {
             POKETONE_CACHE_KEY, POKETONE_SYNC_FLAG_KEY, API_META_KEY, DYNAMIC_GEN_META_KEY,
             'poketone_cache_complete', 'poketone_mega_sync_v12', ...LEGACY_POKETONE_CACHE_KEYS
         ].forEach(k => localStorage.removeItem(k));
+        if (window.PokeDamageCalc && typeof window.PokeDamageCalc.clearMoveAndLearnsetCaches === 'function') {
+            window.PokeDamageCalc.clearMoveAndLearnsetCaches();
+        }
     } catch (e) { }
 }
 

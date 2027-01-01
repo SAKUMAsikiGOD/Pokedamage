@@ -237,47 +237,101 @@
         "Surging Strikes": { jp: "すいりゅうれんだ", type: "みず", category: "physical", power: 25, hits: 3, alwaysCrit: true }
     };
 
+    const MOVES_STORAGE_KEY = 'pokedamage_moves_v1';
+    const API_TIMEOUT_MS = 4500;
     const dynamicMoveCache = new Map();
+    const moveInflight = new Map();
+    let _movesStoreLoaded = false;
+    let _movesSaveTimer = null;
+
+    function fetchWithTimeout(url, timeoutMs = API_TIMEOUT_MS) {
+        if (typeof AbortController === 'undefined') {
+            return fetch(url);
+        }
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), timeoutMs);
+        return fetch(url, { signal: controller.signal }).finally(() => clearTimeout(tid));
+    }
+
+    function ensureMovesStoreLoaded() {
+        if (_movesStoreLoaded) return;
+        _movesStoreLoaded = true;
+        try {
+            const raw = localStorage.getItem(MOVES_STORAGE_KEY);
+            if (!raw) return;
+            const obj = JSON.parse(raw);
+            if (obj && typeof obj === 'object') {
+                for (const [k, v] of Object.entries(obj)) {
+                    if (v && typeof v === 'object') dynamicMoveCache.set(k, v);
+                }
+            }
+        } catch { }
+    }
+
+    function scheduleMovesStoreSave() {
+        if (_movesSaveTimer) return;
+        _movesSaveTimer = setTimeout(() => {
+            _movesSaveTimer = null;
+            try {
+                const obj = {};
+                dynamicMoveCache.forEach((v, k) => { obj[k] = v; });
+                localStorage.setItem(MOVES_STORAGE_KEY, JSON.stringify(obj));
+            } catch { }
+        }, 300);
+    }
 
     async function fetchMoveData(moveNameEn) {
         if (!moveNameEn) return null;
         if (MOVE_PRESETS[moveNameEn]) {
             return { nameEn: moveNameEn, ...MOVE_PRESETS[moveNameEn] };
         }
+        ensureMovesStoreLoaded();
         if (dynamicMoveCache.has(moveNameEn)) {
             return dynamicMoveCache.get(moveNameEn);
         }
+        if (moveInflight.has(moveNameEn)) {
+            return moveInflight.get(moveNameEn);
+        }
 
         const slug = String(moveNameEn).trim().toLowerCase().replace(/['’]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-        try {
-            const res = await fetch(`https://pokeapi.co/api/v2/move/${slug}`);
-            if (!res.ok) return null;
-            const data = await res.json();
-            const damageClass = data?.damage_class?.name || 'status';
-            if (damageClass === 'status' || !data.power) {
-                const info = { nameEn: moveNameEn, jp: moveNameEn, type: TYPE_EN_TO_JP[data?.type?.name] || "ノーマル", category: damageClass, power: data.power || 0 };
+        const promise = (async () => {
+            try {
+                const res = await fetchWithTimeout(`https://pokeapi.co/api/v2/move/${slug}`);
+                if (!res.ok) return null;
+                const data = await res.json();
+                const damageClass = data?.damage_class?.name || 'status';
+                if (damageClass === 'status' || !data.power) {
+                    const info = { nameEn: moveNameEn, jp: moveNameEn, type: TYPE_EN_TO_JP[data?.type?.name] || "ノーマル", category: damageClass, power: data.power || 0 };
+                    dynamicMoveCache.set(moveNameEn, info);
+                    scheduleMovesStoreSave();
+                    return info;
+                }
+                const jaName = data?.names?.find(n => n.language?.name === 'ja')?.name
+                    || data?.names?.find(n => n.language?.name === 'ja-Hrkt')?.name
+                    || moveNameEn;
+                const minHits = data?.meta?.min_hits || 1;
+                const maxHits = data?.meta?.max_hits || 1;
+                const hits = minHits > 1 ? Math.round((minHits + maxHits) / 2) : 1;
+                const info = {
+                    nameEn: moveNameEn,
+                    jp: jaName,
+                    type: TYPE_EN_TO_JP[data?.type?.name] || "ノーマル",
+                    category: damageClass,
+                    power: data.power || 0,
+                    hits
+                };
                 dynamicMoveCache.set(moveNameEn, info);
+                scheduleMovesStoreSave();
                 return info;
+            } catch {
+                return null;
+            } finally {
+                moveInflight.delete(moveNameEn);
             }
-            const jaName = data?.names?.find(n => n.language?.name === 'ja')?.name
-                || data?.names?.find(n => n.language?.name === 'ja-Hrkt')?.name
-                || moveNameEn;
-            const minHits = data?.meta?.min_hits || 1;
-            const maxHits = data?.meta?.max_hits || 1;
-            const hits = minHits > 1 ? Math.round((minHits + maxHits) / 2) : 1;
-            const info = {
-                nameEn: moveNameEn,
-                jp: jaName,
-                type: TYPE_EN_TO_JP[data?.type?.name] || "ノーマル",
-                category: damageClass,
-                power: data.power || 0,
-                hits
-            };
-            dynamicMoveCache.set(moveNameEn, info);
-            return info;
-        } catch {
-            return null;
-        }
+        })();
+
+        moveInflight.set(moveNameEn, promise);
+        return promise;
     }
 
     /**
@@ -610,7 +664,19 @@
     }
 
     const learnsetCache = new Map();
+    const learnsetInflight = new Map();
     const LEARNSET_STORAGE_PREFIX = 'pokedamage_learnset_v1_';
+
+    function hasCachedLearnset(pokemon) {
+        if (!pokemon || (!pokemon.id && !pokemon.rawName)) return false;
+        const cacheId = pokemon.id || pokemon.rawName;
+        if (learnsetCache.has(cacheId)) return true;
+        try {
+            return Boolean(localStorage.getItem(LEARNSET_STORAGE_PREFIX + cacheId));
+        } catch {
+            return false;
+        }
+    }
 
     /**
      * ポケモンが覚える技のスラッグSetをPokeAPIから取得・キャッシュする
@@ -632,9 +698,13 @@
             }
         } catch { }
 
+        if (learnsetInflight.has(cacheId)) {
+            return learnsetInflight.get(cacheId);
+        }
+
         const fetchMovesFor = async (idOrSlug) => {
             try {
-                const res = await fetch(`https://pokeapi.co/api/v2/pokemon/${idOrSlug}`);
+                const res = await fetchWithTimeout(`https://pokeapi.co/api/v2/pokemon/${idOrSlug}`);
                 if (!res.ok) return [];
                 const data = await res.json();
                 return (data.moves || []).map(m => m?.move?.name).filter(Boolean);
@@ -643,20 +713,48 @@
             }
         };
 
-        let slugs = await fetchMovesFor(pokemon.id || pokemon.rawName);
-        if (slugs.length === 0 && pokemon.baseId && pokemon.baseId !== pokemon.id) {
-            slugs = await fetchMovesFor(pokemon.baseId);
-        }
-
-        if (slugs.length > 0) {
-            const set = new Set(slugs);
-            learnsetCache.set(cacheId, set);
+        const promise = (async () => {
             try {
-                localStorage.setItem(LEARNSET_STORAGE_PREFIX + cacheId, JSON.stringify(slugs));
-            } catch { }
-            return set;
+                let slugs = await fetchMovesFor(pokemon.id || pokemon.rawName);
+                if (slugs.length === 0 && pokemon.baseId && pokemon.baseId !== pokemon.id) {
+                    slugs = await fetchMovesFor(pokemon.baseId);
+                }
+                if (slugs.length > 0) {
+                    const set = new Set(slugs);
+                    learnsetCache.set(cacheId, set);
+                    try {
+                        localStorage.setItem(LEARNSET_STORAGE_PREFIX + cacheId, JSON.stringify(slugs));
+                    } catch { }
+                    return set;
+                }
+                return null;
+            } finally {
+                learnsetInflight.delete(cacheId);
+            }
+        })();
+
+        learnsetInflight.set(cacheId, promise);
+        return promise;
+    }
+
+    function clearMoveAndLearnsetCaches() {
+        if (_movesSaveTimer) {
+            clearTimeout(_movesSaveTimer);
+            _movesSaveTimer = null;
         }
-        return null;
+        dynamicMoveCache.clear();
+        learnsetCache.clear();
+        try {
+            localStorage.removeItem(MOVES_STORAGE_KEY);
+            const keysToRemove = [];
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (k && k.startsWith(LEARNSET_STORAGE_PREFIX)) {
+                    keysToRemove.push(k);
+                }
+            }
+            keysToRemove.forEach(k => localStorage.removeItem(k));
+        } catch { }
     }
 
     function doesPokemonLearnMove(learnset, moveNameEn) {
@@ -676,6 +774,8 @@
         getTypeEffectiveness,
         fetchMoveData,
         fetchPokemonLearnset,
+        hasCachedLearnset,
+        clearMoveAndLearnsetCaches,
         doesPokemonLearnMove,
         calculateDamage
     };
