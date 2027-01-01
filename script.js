@@ -497,7 +497,7 @@
         } else {
             cardH.className = activeCls; cardN.className = inactiveCls;
             chkH.className = chkActive; chkN.className = chkInactive;
-            lbl.textContent = '選択中：ハードモード (全対象＋ギミック・20秒・6択)';
+            lbl.textContent = '選択中：ハードモード (ギリギリ厳選＋ギミック・20秒・2〜3択)';
         }
     };
 
@@ -519,85 +519,187 @@
         };
     }
 
-    async function buildQuizQuestion(pool, isHard) {
-        for (let attempt = 0; attempt < 18; attempt++) {
-            const atkRank = pool[Math.floor(Math.random() * pool.length)];
-            const defRank = pool[Math.floor(Math.random() * pool.length)];
-            if (!atkRank || !defRank || atkRank.showdownId === defRank.showdownId) continue;
+    const HARD_CHOICE_ORDER = ['ohko', 'rand1_high', 'rand1_low', '2hko', 'rand2', '3+'];
+    const HARD_CHOICE_DEFS = {
+        ohko: { key: 'ohko', label: '確定1発 (100%)' },
+        rand1_high: { key: 'rand1_high', label: '乱数1発 (50%以上)' },
+        rand1_low: { key: 'rand1_low', label: '乱数1発 (50%未満)' },
+        '2hko': { key: '2hko', label: '確定2発' },
+        rand2: { key: 'rand2', label: '乱数2発' },
+        '3+': { key: '3+', label: '確定3発以下' }
+    };
 
-            const [atkPoke, defPoke] = await Promise.all([
-                ensureChampionsPokemonResolved(atkRank),
-                ensureChampionsPokemonResolved(defRank)
-            ]);
-            if (!atkPoke || !defPoke) continue;
+    /**
+     * ハードモード用: ダメージが1発ライン(100%)または2発ライン(50%)の境界にどれだけ近いかを評価
+     */
+    function getBorderlineDistance(res) {
+        if (!res || res.max <= 0) return 999;
+        // 乱数1発・乱数2発は常に境界そのもの (距離0)
+        if (res.rand1Tier === 'rand1_high' || res.rand1Tier === 'rand1_low' || res.rand1Tier === 'rand2') {
+            return 0;
+        }
+        const d100 = Math.min(Math.abs(res.minPct - 100), Math.abs(res.maxPct - 100));
+        const d50 = Math.min(Math.abs(res.minPct - 50), Math.abs(res.maxPct - 50));
+        return Math.min(d100, d50);
+    }
 
-            let atkBattle, defBattle, atkLearnset;
-            try {
-                [atkBattle, defBattle, atkLearnset] = await Promise.all([
-                    fetchChampionsBattleData('Singles', atkRank.showdownId, 'Current'),
-                    fetchChampionsBattleData('Singles', defRank.showdownId, 'Current'),
-                    window.PokeDamageCalc.fetchPokemonLearnset(atkPoke)
-                ]);
-            } catch { continue; }
+    function isHardBorderlineResult(res) {
+        if (!res || res.max <= 0) return false;
+        const { rand1Tier, minPct, maxPct } = res;
+        // 1発ライン超ギリギリ (確定1発でもmin 100〜116%、乱数1発、確定2発でもmax 84〜99.9%)
+        if (rand1Tier === 'rand1_high' || rand1Tier === 'rand1_low') return true;
+        if (rand1Tier === 'ohko' && minPct <= 116) return true;
+        if (rand1Tier === '2hko' && maxPct >= 84) return true;
+        // 2発ライン超ギリギリ (確定2発でもmin 50〜58%、乱数2発、確定3発でもmax 42〜49.9%)
+        if (rand1Tier === 'rand2') return true;
+        if (rand1Tier === '2hko' && minPct <= 58) return true;
+        if (rand1Tier === '3+' && maxPct >= 42) return true;
+        return false;
+    }
 
-            const atkRows = atkBattle?.rows || [];
-            const defRows = defBattle?.rows || [];
+    /**
+     * 問題ごとの実ダメージに応じて、ギリギリ迷う隣接の2〜3択を動的生成する
+     */
+    function buildHardChoicesForResult(res) {
+        const { rand1Tier, minPct, maxPct, ohkoProb } = res;
+        let keys;
 
-            // 攻撃側が実際に覚える、採用率上位のメジャーな攻撃技を選出
-            const allMoveRows = atkRows
-                .filter(r => r.category === 'move')
-                .sort((a, b) => (parseFloat(b.percentage_value) || 0) - (parseFloat(a.percentage_value) || 0));
-
-            // 採用率15%以上をメジャー枠とし、少なければ上位4つまで候補に含める
-            let majorRows = allMoveRows.filter(r => (parseFloat(r.percentage_value) || 0) >= 15);
-            if (majorRows.length < 3) {
-                majorRows = allMoveRows.slice(0, isHard ? 5 : 4);
+        if (rand1Tier === 'ohko') {
+            keys = minPct <= 108 ? ['ohko', 'rand1_high', 'rand1_low'] : ['ohko', 'rand1_high'];
+        } else if (rand1Tier === 'rand1_high') {
+            if (minPct >= 93) {
+                keys = ['ohko', 'rand1_high'];
+            } else if (ohkoProb >= 75) {
+                keys = ['ohko', 'rand1_high', 'rand1_low'];
             } else {
-                majorRows = majorRows.slice(0, isHard ? 6 : 4);
+                keys = maxPct < 110 ? ['ohko', 'rand1_high', 'rand1_low'] : ['rand1_high', 'rand1_low'];
             }
-
-            const validMoves = [];
-            for (const mr of majorRows) {
-                if (!window.PokeDamageCalc.doesPokemonLearnMove(atkLearnset, mr.name)) continue;
-                const md = await window.PokeDamageCalc.fetchMoveData(mr.name);
-                if (md && md.category !== 'status' && md.power > 0) {
-                    validMoves.push({ move: md, weight: Math.max(10, parseFloat(mr.percentage_value) || 20) });
-                }
+        } else if (rand1Tier === 'rand1_low') {
+            if (ohkoProb >= 31.3) {
+                keys = ['rand1_high', 'rand1_low', '2hko'];
+            } else if (maxPct <= 104) {
+                keys = ['rand1_low', '2hko'];
+            } else {
+                keys = ['rand1_high', 'rand1_low', '2hko'];
             }
+        } else if (rand1Tier === '2hko') {
+            if (maxPct >= 92) {
+                keys = ['rand1_low', '2hko'];
+            } else if (maxPct >= 82) {
+                keys = ['rand1_high', 'rand1_low', '2hko'];
+            } else if (minPct <= 54) {
+                keys = ['2hko', 'rand2'];
+            } else if (minPct <= 60) {
+                keys = ['2hko', 'rand2', '3+'];
+            } else {
+                // 中間帯でも近い方の境界に絞る
+                keys = (100 - maxPct) <= (minPct - 50) ? ['rand1_low', '2hko'] : ['2hko', 'rand2'];
+            }
+        } else if (rand1Tier === 'rand2') {
+            if (minPct >= 46 && maxPct >= 55) {
+                keys = ['2hko', 'rand2'];
+            } else if (maxPct <= 54) {
+                keys = ['rand2', '3+'];
+            } else {
+                keys = ['2hko', 'rand2', '3+'];
+            }
+        } else {
+            // '3+'
+            keys = maxPct >= 45 ? ['rand2', '3+'] : ['2hko', 'rand2', '3+'];
+        }
 
-            let chosenMove = null;
-            if (validMoves.length > 0) {
-                // 採用率の重み付きランダムでメジャー技を選出
-                const totalWeight = validMoves.reduce((s, v) => s + v.weight, 0);
+        // 正解キーを必ず含め、重複排除＆強さ順に並べる
+        const set = new Set(keys);
+        set.add(rand1Tier);
+        return HARD_CHOICE_ORDER.filter(k => set.has(k)).map(k => HARD_CHOICE_DEFS[k]);
+    }
+
+    async function evaluateSingleQuizCandidate(pool, isHard, usedPairKeys) {
+        const atkRank = pool[Math.floor(Math.random() * pool.length)];
+        const defRank = pool[Math.floor(Math.random() * pool.length)];
+        if (!atkRank || !defRank || atkRank.showdownId === defRank.showdownId) return null;
+
+        const pairKey = `${atkRank.showdownId}>${defRank.showdownId}`;
+        if (usedPairKeys && usedPairKeys.has(pairKey)) return null;
+
+        const [atkPoke, defPoke] = await Promise.all([
+            ensureChampionsPokemonResolved(atkRank),
+            ensureChampionsPokemonResolved(defRank)
+        ]);
+        if (!atkPoke || !defPoke) return null;
+
+        let atkBattle, defBattle, atkLearnset;
+        try {
+            [atkBattle, defBattle, atkLearnset] = await Promise.all([
+                fetchChampionsBattleData('Singles', atkRank.showdownId, 'Current'),
+                fetchChampionsBattleData('Singles', defRank.showdownId, 'Current'),
+                window.PokeDamageCalc.fetchPokemonLearnset(atkPoke)
+            ]);
+        } catch { return null; }
+
+        const atkRows = atkBattle?.rows || [];
+        const defRows = defBattle?.rows || [];
+
+        // 攻撃側が実際に覚える、採用率上位のメジャーな攻撃技を選出
+        const allMoveRows = atkRows
+            .filter(r => r.category === 'move')
+            .sort((a, b) => (parseFloat(b.percentage_value) || 0) - (parseFloat(a.percentage_value) || 0));
+
+        let majorRows = allMoveRows.filter(r => (parseFloat(r.percentage_value) || 0) >= 15);
+        if (majorRows.length < 3) {
+            majorRows = allMoveRows.slice(0, isHard ? 5 : 4);
+        } else {
+            majorRows = majorRows.slice(0, isHard ? 6 : 4);
+        }
+
+        const validMoves = [];
+        for (const mr of majorRows) {
+            if (!window.PokeDamageCalc.doesPokemonLearnMove(atkLearnset, mr.name)) continue;
+            const md = await window.PokeDamageCalc.fetchMoveData(mr.name);
+            if (md && md.category !== 'status' && md.power > 0) {
+                validMoves.push({ move: md, weight: Math.max(10, parseFloat(mr.percentage_value) || 20) });
+            }
+        }
+
+        let fallbackMoves = [];
+        if (validMoves.length === 0 && atkLearnset && atkLearnset.size > 0) {
+            const presetKeys = Object.keys(window.PokeDamageCalc.MOVE_PRESETS).filter(k =>
+                window.PokeDamageCalc.doesPokemonLearnMove(atkLearnset, k)
+            );
+            const stabKeys = presetKeys.filter(k => (atkPoke.types || []).includes(window.PokeDamageCalc.MOVE_PRESETS[k].type));
+            const pickPool = stabKeys.length > 0 ? stabKeys : presetKeys;
+            fallbackMoves = pickPool.map(pk => ({ move: { nameEn: pk, ...window.PokeDamageCalc.MOVE_PRESETS[pk] }, weight: 20 }));
+        }
+
+        const movePool = validMoves.length > 0 ? validMoves : fallbackMoves;
+        if (movePool.length === 0) return null;
+
+        const atkNature = pickWeightedOrTop(atkRows, 'stat_alignment', 3)?.name || 'Serious';
+        const defNature = pickWeightedOrTop(defRows, 'stat_alignment', 3)?.name || 'Serious';
+        const atkItem = pickWeightedOrTop(atkRows, 'held_item', 3)?.name || 'None';
+        const defItem = pickWeightedOrTop(defRows, 'held_item', 3)?.name || 'None';
+        const atkAbility = pickWeightedOrTop(atkRows, 'ability', 2)?.name || 'None';
+        const defAbility = pickWeightedOrTop(defRows, 'ability', 2)?.name || 'None';
+        const atkSp = parseSpRow(pickWeightedOrTop(atkRows, 'stat_points', 3));
+        const defSp = parseSpRow(pickWeightedOrTop(defRows, 'stat_points', 3));
+
+        // ハードモードではこの対面で使える全メジャー技を総当たりし、一番ギリギリの技・ギミックを優先採用
+        const movesToTest = isHard
+            ? movePool.map(v => v.move).sort(() => Math.random() - 0.5)
+            : [(() => {
+                const totalWeight = movePool.reduce((s, v) => s + v.weight, 0);
                 let r = Math.random() * totalWeight;
-                for (const v of validMoves) {
+                for (const v of movePool) {
                     r -= v.weight;
-                    if (r <= 0) { chosenMove = v.move; break; }
+                    if (r <= 0) return v.move;
                 }
-                if (!chosenMove) chosenMove = validMoves[0].move;
-            } else if (atkLearnset && atkLearnset.size > 0) {
-                // フォールバック: 覚えるプリセット技からタイプ一致の攻撃技を優先選出
-                const presetKeys = Object.keys(window.PokeDamageCalc.MOVE_PRESETS).filter(k =>
-                    window.PokeDamageCalc.doesPokemonLearnMove(atkLearnset, k)
-                );
-                const stabKeys = presetKeys.filter(k => (atkPoke.types || []).includes(window.PokeDamageCalc.MOVE_PRESETS[k].type));
-                const pickPool = stabKeys.length > 0 ? stabKeys : presetKeys;
-                if (pickPool.length > 0) {
-                    const pk = pickPool[Math.floor(Math.random() * pickPool.length)];
-                    chosenMove = { nameEn: pk, ...window.PokeDamageCalc.MOVE_PRESETS[pk] };
-                }
-            }
-            if (!chosenMove) continue;
+                return movePool[0].move;
+            })()];
 
-            const atkNature = pickWeightedOrTop(atkRows, 'stat_alignment', 3)?.name || 'Serious';
-            const defNature = pickWeightedOrTop(defRows, 'stat_alignment', 3)?.name || 'Serious';
-            const atkItem = pickWeightedOrTop(atkRows, 'held_item', 3)?.name || 'None';
-            const defItem = pickWeightedOrTop(defRows, 'held_item', 3)?.name || 'None';
-            const atkAbility = pickWeightedOrTop(atkRows, 'ability', 2)?.name || 'None';
-            const defAbility = pickWeightedOrTop(defRows, 'ability', 2)?.name || 'None';
-            const atkSp = parseSpRow(pickWeightedOrTop(atkRows, 'stat_points', 3));
-            const defSp = parseSpRow(pickWeightedOrTop(defRows, 'stat_points', 3));
+        let best = null;
+        let bestDist = Infinity;
 
+        for (const chosenMove of movesToTest) {
             const field = { weather: 'none', terrain: 'none', isCrit: false, reflect: false, lightScreen: false };
             const atkStage = { atk: 0, spa: 0 };
             const defStage = { def: 0, spd: 0 };
@@ -627,18 +729,65 @@
                 field
             });
 
-            // 毎回無効(0ダメージ)だと面白くないので、無効は低確率に抑える
-            if (calcResult.max === 0 && Math.random() < 0.85) continue;
+            if (calcResult.max === 0 && (isHard || Math.random() < 0.85)) continue;
 
-            return {
+            const candidate = {
+                pairKey,
                 attacker: atkSetup,
                 defender: defSetup,
                 move: chosenMove,
                 field,
                 calcResult
             };
+
+            if (!isHard) {
+                return candidate;
+            }
+
+            const dist = getBorderlineDistance(calcResult);
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = candidate;
+            }
+            if (isHardBorderlineResult(calcResult)) {
+                return candidate;
+            }
         }
-        return null;
+        return best;
+    }
+
+    async function buildQuizQuestion(pool, isHard, usedPairKeys) {
+        if (!isHard) {
+            for (let attempt = 0; attempt < 18; attempt++) {
+                const c = await evaluateSingleQuizCandidate(pool, false, usedPairKeys);
+                if (c) return c;
+            }
+            return null;
+        }
+
+        // ハードモード: 並列バッチで超ギリギリ(1発/2発境界)の問題を高速探索
+        let bestFallback = null;
+        let bestFallbackDist = Infinity;
+        const maxRounds = 14;
+        const batchSize = 3;
+
+        for (let round = 0; round < maxRounds; round++) {
+            const results = await Promise.all(
+                Array.from({ length: batchSize }, () => evaluateSingleQuizCandidate(pool, true, usedPairKeys))
+            );
+            for (const c of results) {
+                if (!c) continue;
+                if (isHardBorderlineResult(c.calcResult)) {
+                    return c;
+                }
+                const dist = getBorderlineDistance(c.calcResult);
+                if (dist < bestFallbackDist) {
+                    bestFallbackDist = dist;
+                    bestFallback = c;
+                }
+            }
+        }
+        return bestFallback;
     }
 
     window.startQuizSession = async function () {
@@ -651,15 +800,19 @@
         const startBtn = document.getElementById('quiz-start-btn');
         const origHtml = startBtn.innerHTML;
         startBtn.disabled = true;
-        startBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i><span>問題を生成中 (10問)...</span>';
 
         const isHard = quizDifficulty === 'hard';
         const pool = isHard ? championsRankings : championsRankings.slice(0, 50);
 
         const questions = [];
+        const usedPairKeys = new Set();
         for (let i = 0; i < 10; i++) {
-            const q = await buildQuizQuestion(pool, isHard);
-            if (q) questions.push(q);
+            startBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>${isHard ? 'ギリギリ問題を厳選中' : '問題を生成中'} (${i + 1} / 10問)...</span>`;
+            const q = await buildQuizQuestion(pool, isHard, usedPairKeys);
+            if (q) {
+                if (q.pairKey) usedPairKeys.add(q.pairKey);
+                questions.push(q);
+            }
         }
 
         startBtn.disabled = false;
@@ -769,23 +922,29 @@
             fbEl.classList.add('hidden');
         }
 
-        // 選択肢描画
-        const choices = isHard ? [
-            { key: 'ohko', label: '確定1発 (100%)' },
-            { key: 'rand1_high', label: '乱数1発 (50%以上)' },
-            { key: 'rand1_low', label: '乱数1発 (50%未満)' },
-            { key: '2hko', label: '確定2発' },
-            { key: 'rand2', label: '乱数2発' },
-            { key: '3+', label: '確定3発以下' }
-        ] : [
-            { key: 'ohko', label: '確定1発 (100%)' },
-            { key: 'rand1', label: '乱数1発' },
-            { key: '2hko', label: '確定2発' },
-            { key: '3+', label: '確定3発以下 (乱2含む)' }
-        ];
+        // 選択肢描画 (ハードは問題ごとにギリギリ迷う2〜3択を動的生成)
+        const choices = isHard
+            ? buildHardChoicesForResult(q.calcResult)
+            : [
+                { key: 'ohko', label: '確定1発 (100%)' },
+                { key: 'rand1', label: '乱数1発' },
+                { key: '2hko', label: '確定2発' },
+                { key: '3+', label: '確定3発以下 (乱2含む)' }
+            ];
+
+        document.getElementById('quiz-q-badge').textContent = `Q${quizState.currentIndex + 1} / ${totalQ}`;
+        document.getElementById('quiz-mode-pill').textContent = isHard
+            ? `ハード (20秒・厳選${choices.length}択)`
+            : 'ノーマル (30秒・4択)';
 
         const container = document.getElementById('quiz-choices-container');
-        container.className = isHard ? 'grid grid-cols-2 sm:grid-cols-3 gap-3' : 'grid grid-cols-2 sm:grid-cols-4 gap-3';
+        if (isHard) {
+            container.className = choices.length === 2
+                ? 'grid grid-cols-2 gap-3 max-w-xl mx-auto w-full'
+                : 'grid grid-cols-1 sm:grid-cols-3 gap-3 max-w-3xl mx-auto w-full';
+        } else {
+            container.className = 'grid grid-cols-2 sm:grid-cols-4 gap-3';
+        }
         container.innerHTML = choices.map(c => `
             <button type="button" data-choice-key="${c.key}" onclick="submitQuizAnswer('${c.key}')"
                 class="quiz-choice-btn py-4 px-3 rounded-2xl bg-white border-2 border-slate-200 hover:border-rose-500 hover:bg-rose-50/40 text-slate-800 font-black text-xs sm:text-sm shadow-2xs transition-all cursor-pointer active:scale-95">
